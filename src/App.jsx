@@ -288,7 +288,7 @@ export default function App() {
         // SIGNED_IN may fire again on browser focus. Do not unmount the active
         // route or redirect a user whose existing account is being refreshed.
         if(!sameAccount){
-          const currentPath=window.location.pathname.replace(/^\\/+|\\/+$/g,"")||"landing";
+          const currentPath=window.location.pathname.split("/").filter(Boolean).join("/")||"landing";
           if(currentPath==="landing"||currentPath==="auth")routeByRole(result.data.role);
           else setView(currentPath);
         }
