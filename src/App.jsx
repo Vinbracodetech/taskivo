@@ -1,5 +1,5 @@
 import { useWalletSummary } from './lib/useWalletSummary.js';
-import { useState, useEffect, lazy, Suspense } from "react";
+import { useState, useEffect, useRef, lazy, Suspense } from "react";
 import NotificationBell from "./components/NotificationBell.jsx";
 import { supabase } from "./lib/supabase.js";
 import CSS from "./styles/global.js";
@@ -150,6 +150,7 @@ export default function App() {
   const walletSummary=useWalletSummary(user?.id,view);
   var [inboxCount,setInboxCount]=useState(null);
   var [loading, setLoading] = useState(true);
+  const profileOwner=useRef(null), profileRequest=useRef(null);
   var { toasts, show: showToast } = useToast();
   var [theme, setTheme] = useState(localStorage.getItem("taskivo-theme") || "dark");
 
@@ -256,11 +257,11 @@ export default function App() {
     const load=(session)=>{
       if(!active) return;
       if(session?.user) loadProfile(session.user).catch(()=>{if(active)setLoading(false);});
-      else {setUser(null);setLoading(false);}
+      else {profileOwner.current=null;profileRequest.current=null;setUser(null);setLoading(false);}
     };
     supabase.auth.getSession().then(({data})=>load(data?.session)).catch(()=>{if(active)setLoading(false);});
     const listener=supabase.auth.onAuthStateChange((event,session)=>{
-      if(event==="SIGNED_OUT"){sessionStorage.removeItem("taskivo_return_to");setUser(null);navigate("landing");setLoading(false);}
+      if(event==="SIGNED_OUT"){clearTimeout(timer);profileOwner.current=null;profileRequest.current=null;sessionStorage.removeItem("taskivo_return_to");setUser(null);navigate("landing");setLoading(false);}
       if(event==="SIGNED_IN"){clearTimeout(timer);timer=setTimeout(()=>load(session),0);}
     });
     return ()=>{active=false;clearTimeout(timer);listener.data.subscription.unsubscribe();};
@@ -268,62 +269,45 @@ export default function App() {
 
   // --- 🔥 UPDATED LOAD PROFILE WITH SECURE UPSERT 🔥 ---
   async function loadProfile(authUser) {
-    setLoading(true);
-    var result = await supabase.from("profiles").select("*").eq("id", authUser.id).single();
-    
-    // Check path for correct routing after auth
-    var currentPath = window.location.pathname.replace(/^\/+|\/+$/g, "") || "landing";
-    if (currentPath.includes("?")) currentPath = currentPath.split("?")[0];
-
-    if (result.data) {
-      if (result.data.role === 'suspended') {
-        await supabase.auth.signOut();
-        showToast("Your account has been suspended by an administrator.", "error");
-        setUser(null);
-        navigate("landing");
-        setLoading(false);
-        return;
-      }
-
-      setUser(result.data);
-      if (currentPath === "landing" || currentPath === "auth") {
-        routeByRole(result.data.role);
+    if (!authUser?.id || profileRequest.current?.id===authUser.id) return;
+    const request={id:authUser.id};
+    profileRequest.current=request;
+    const sameAccount=profileOwner.current===authUser.id;
+    if (!sameAccount) { setLoading(true); setUser(null); }
+    try {
+      const result=await supabase.from("profiles").select("*").eq("id",authUser.id).single();
+      if(profileRequest.current!==request)return;
+      if(result.data){
+        if(result.data.role==='suspended'){
+          await supabase.auth.signOut();
+          showToast("Your account has been suspended by an administrator.","error");
+          return;
+        }
+        profileOwner.current=authUser.id;
+        setUser(result.data);
+        // SIGNED_IN may fire again on browser focus. Do not unmount the active
+        // route or redirect a user whose existing account is being refreshed.
+        if(!sameAccount){
+          const currentPath=window.location.pathname.replace(/^\\/+|\\/+$/g,"")||"landing";
+          if(currentPath==="landing"||currentPath==="auth")routeByRole(result.data.role);
+          else setView(currentPath);
+        }
       } else {
-        setView(currentPath);
+        if(result.error?.code!=='PGRST116')throw result.error||new Error("Profile unavailable");
+        // Only a genuine missing profile may create a new account record.
+        const newProfile={id:authUser.id,email:authUser.email,full_name:authUser.user_metadata?.full_name||"",role:'earner',points:0,pilot_claimed:false,local_currency:'NGN'};
+        const {error}=await supabase.from("profiles").insert(newProfile);
+        if(profileRequest.current!==request)return;
+        if(error)throw error;
+        localStorage.removeItem('taskivo_role');localStorage.removeItem('taskivo_grant');
+        profileOwner.current=authUser.id;setUser(newProfile);
+        if(!sameAccount)routeByRole('earner');
       }
-    } else {
-      // User does not exist yet (First time logging in after registration OR ghost account recovery)
-      var intendedRole = 'earner';
-      var grantRequested = localStorage.getItem('taskivo_grant') === 'true';
-      
-      var newProfile = {
-        id: authUser.id,
-        email: authUser.email,
-        full_name: authUser.user_metadata ? authUser.user_metadata.full_name || "" : "",
-        role: intendedRole, 
-        points: 0,
-        pilot_claimed: false,
-        local_currency: 'NGN' // Ensuring default currency to prevent crash
-      };
-      
-      // 🔥 FIX: Replaced .insert() with .upsert() to resurrect deleted ghost accounts safely
-      const { error: upsertErr } = await supabase.from("profiles").insert(newProfile);
-      
-      if (upsertErr) {
-        console.error("Upsert failed:", upsertErr);
-        showToast("Critical Error: Could not initialize profile.", "error");
-        setLoading(false);
-        return;
-      }
-      
-      // Clean up local storage
-      localStorage.removeItem('taskivo_role');
-      localStorage.removeItem('taskivo_grant');
-      
-      setUser(newProfile);
-      routeByRole(intendedRole); 
+    } catch(error){
+      if(profileRequest.current===request&&!sameAccount)showToast("Could not load your profile. Please try again.","error");
+    } finally {
+      if(profileRequest.current===request){profileRequest.current=null;if(!sameAccount)setLoading(false);}
     }
-    setLoading(false);
   }
 
   function routeByRole(role) {
@@ -423,7 +407,7 @@ export default function App() {
             {view.startsWith("article-") && <ArticleView navigate={navigate} id={view} user={user} setAuthMode={setAuthMode} />}
 
             {view === "user-dashboard" && user && <Dashboard user={user} navigate={navigate} showToast={showToast} inboxCount={inboxCount} walletSummary={walletSummary}/>}
-            {view === "tasks" && user && <EarningMarketplace navigate={navigate} user={user} />}
+            {view === "tasks" && user && <EarningMarketplace key={user.id} navigate={navigate} user={user} />}
             {view.startsWith("player/") && user && <div style={{padding:'48px 5%',maxWidth:900,margin:'0 auto',color:'var(--ink)'}}><h1 style={{fontSize:28,fontWeight:800}}>Earning opportunities</h1><p style={{lineHeight:1.7,color:'var(--slate)'}}>Legacy tasks are temporarily paused while reward verification is upgraded. Partner-funded surveys will open after settlement and safety checks.</p><button onClick={()=>navigate('offerwalls')} style={{background:'var(--lime)',color:'#000',border:0,borderRadius:12,padding:'12px 20px',fontWeight:700}}>Explore Offerwalls & Surveys</button></div>}
             {view === "wallet" && user && <Wallet user={user} navigate={navigate} walletSummary={walletSummary} />}
             {view === "history" && user && <History session={{user}} navigate={navigate} />}
